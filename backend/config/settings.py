@@ -1,27 +1,27 @@
 """
-Django settings for CodeXplain backend.
-Structured for FAANG-standard layered architecture.
+Django settings for the CodeXplain backend.
+
+Anything that differs between local development and Render comes from
+environment variables (see .env.example). The defaults here are for local work.
 """
 
 import os
 from pathlib import Path
+
 from dotenv import load_dotenv
 
 load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
-# ─── Security ────────────────────────────────────────────────────────────────
+# ─── Core ─────────────────────────────────────────────────────────────────────
+# The fallback secret key is for local development only. Render must set
+# DJANGO_SECRET_KEY, and DEBUG=False.
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-secret-key-change-in-production")
 DEBUG = os.environ.get("DEBUG", "True") == "True"
 ALLOWED_HOSTS = os.environ.get("ALLOWED_HOSTS", "localhost,127.0.0.1").split(",")
 
-# ─── Applications ─────────────────────────────────────────────────────────────
-# Why this order matters:
-# - django.contrib.* provides core Django functionality
-# - corsheaders must come before any app that handles requests
-# - drf_spectacular auto-generates OpenAPI docs from our ViewSets
-# - explainer is our domain layer
+# ─── Apps ─────────────────────────────────────────────────────────────────────
 INSTALLED_APPS = [
     "django.contrib.admin",
     "django.contrib.auth",
@@ -31,16 +31,15 @@ INSTALLED_APPS = [
     "django.contrib.staticfiles",
     # Third-party
     "rest_framework",
+    "rest_framework.authtoken",  # the Token model behind register/login
     "corsheaders",
-    "drf_spectacular",
-    "rest_framework.authtoken",
-    # Local
+    "drf_spectacular",  # generates the Swagger/OpenAPI docs
+    # Ours
     "explainer",
 ]
 
-# ─── Middleware ───────────────────────────────────────────────────────────────
-# Why CorsMiddleware is first: it must intercept OPTIONS preflight requests
-# before any other middleware processes them.
+# CorsMiddleware goes first so it can answer the browser's preflight (OPTIONS)
+# requests before anything else gets a chance to reject them.
 MIDDLEWARE = [
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.security.SecurityMiddleware",
@@ -72,12 +71,9 @@ TEMPLATES = [
 
 WSGI_APPLICATION = "config.wsgi.application"
 
-# ─── Database — PostgreSQL ────────────────────────────────────────────────────
-# Why PostgreSQL over SQLite:
-# - ACID compliance for concurrent writes (multiple users submitting at once)
-# - JSON field support for storing structured explanation metadata
-# - Full-text search on code/explanation fields at scale
-# - Production-grade: SQLite is file-based, unsuitable for multi-process servers
+# ─── Database ─────────────────────────────────────────────────────────────────
+# PostgreSQL rather than SQLite because the web process and the Celery worker
+# both write to it, and SQLite's file locking handles that badly.
 DATABASES = {
     "default": {
         "ENGINE": "django.db.backends.postgresql",
@@ -86,68 +82,65 @@ DATABASES = {
         "PASSWORD": os.environ.get("DB_PASSWORD", ""),
         "HOST": os.environ.get("DB_HOST", "localhost"),
         "PORT": os.environ.get("DB_PORT", "5432"),
+        # Give up after 10 seconds instead of hanging if the database can't be
+        # reached. Without this, a bad host can leave a deploy stuck and silent
+        # until Render times it out.
+        "OPTIONS": {"connect_timeout": 10},
     }
 }
 
-# ─── Redis Cache ──────────────────────────────────────────────────────────────
-# Why Redis for caching:
-# - In-memory = microsecond read times vs milliseconds for DB
-# - Supports TTL (time-to-live) natively — cache entries auto-expire
-# - Shared across multiple Django worker processes (unlike local-memory cache)
-# - Same Redis instance doubles as Celery broker, reducing infrastructure cost
+# ─── Redis ────────────────────────────────────────────────────────────────────
+# One Redis instance is used for both the cache and the Celery broker.
+# KEY_PREFIX keeps our cached explanations apart from Celery's own keys.
+# IGNORE_EXCEPTIONS turns a Redis outage into cache misses instead of errors.
+REDIS_URL = os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0")
+
 CACHES = {
     "default": {
         "BACKEND": "django_redis.cache.RedisCache",
-        "LOCATION": os.environ.get("REDIS_URL", "redis://127.0.0.1:6379/0"),
+        "LOCATION": REDIS_URL,
         "OPTIONS": {
             "CLIENT_CLASS": "django_redis.client.DefaultClient",
             "SOCKET_CONNECT_TIMEOUT": 5,
             "SOCKET_TIMEOUT": 5,
-            "IGNORE_EXCEPTIONS": True,  # Degrade gracefully if Redis is down
+            "IGNORE_EXCEPTIONS": True,
         },
         "KEY_PREFIX": "codexplain",
-        "TIMEOUT": 60 * 60 * 24,  # 24 hours default TTL
+        "TIMEOUT": 60 * 60 * 24,  # cached explanations live for 24 hours
     }
 }
 
-# ─── Celery — Async Task Queue ────────────────────────────────────────────────
-# Why Celery:
-# - Groq API calls take 1-5 seconds — blocking the web worker for this is
-#   unacceptable at scale. A blocked worker can't handle other requests.
-# - Celery offloads the LLM call to a separate worker process.
-# - The web server returns a task_id immediately; client polls for result.
-# - This is the standard pattern at FAANG for any slow external API call.
-CELERY_BROKER_URL = "redis://127.0.0.1:6379/0"
-CELERY_RESULT_BACKEND = "redis://127.0.0.1:6379/0"
-CELERY_BROKER_TRANSPORT = "redis"
+# ─── Celery ───────────────────────────────────────────────────────────────────
+# A Groq call can take several seconds, so the view hands it to a worker and
+# returns straight away. The frontend then polls for the result.
+# config/celery.py loads these with config_from_object(namespace="CELERY").
+CELERY_BROKER_URL = REDIS_URL
+CELERY_RESULT_BACKEND = REDIS_URL
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
 CELERY_TIMEZONE = "UTC"
 CELERY_TASK_TRACK_STARTED = True
-CELERY_TASK_TIME_LIMIT = 60  # Kill tasks that run > 60 seconds
+CELERY_TASK_TIME_LIMIT = 60  # stop any single task that runs past a minute
 
 # ─── Django REST Framework ────────────────────────────────────────────────────
+# There are no default throttle classes on purpose. Only the explain endpoint
+# is throttled (set on the view itself), because it's the only one that costs
+# money. Polling and the health check stay free, otherwise one explanation
+# would use up most of the hourly limit.
+# Register and login use their own "auth" scope so brute-force attempts don't
+# eat into the explain limit.
+# Rates come from the environment so they can be loosened locally (for example
+# THROTTLE_ANON=1000/hour in backend/.env) without editing code.
 REST_FRAMEWORK = {
-    # Why both throttle classes:
-    # - AnonRateThrottle: anonymous users get 10 requests/hour
-    #   Protects the paid Groq API from public abuse
-    # - UserRateThrottle: authenticated users get 100 requests/hour
-    #   Gives registered users more headroom while still protecting the API
-    # - In a FAANG interview: "we protect the expensive external API
-    #   dependency at the DRF layer before it hits business logic"
-    "DEFAULT_THROTTLE_CLASSES": [
-        "rest_framework.throttling.AnonRateThrottle",
-        "rest_framework.throttling.UserRateThrottle",
-    ],
     "DEFAULT_THROTTLE_RATES": {
-        "anon": "1000/hour",
-        "user": "1000/hour",
+        "anon": os.environ.get("THROTTLE_ANON", "10/hour"),
+        "user": os.environ.get("THROTTLE_USER", "100/hour"),
+        "auth": os.environ.get("THROTTLE_AUTH", "20/hour"),
     },
-    # Centralized exception handling — all errors go through one handler
-    # so error format is consistent across every endpoint
+    # Every error goes through one handler so the frontend always gets the
+    # same shape: error, code, status_code.
     "EXCEPTION_HANDLER": "core.exceptions.custom_exception_handler",
-    # Auto-generate OpenAPI schema for drf-spectacular
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     "DEFAULT_RENDERER_CLASSES": [
         "rest_framework.renderers.JSONRenderer",
@@ -157,11 +150,7 @@ REST_FRAMEWORK = {
     ],
 }
 
-# ─── API Documentation (drf-spectacular) ─────────────────────────────────────
-# Why drf-spectacular:
-# - Auto-generates OpenAPI 3.0 spec from your ViewSets and Serializers
-# - Zero manual documentation — the code IS the docs
-# - FAANG teams expect documented APIs; this gives you Swagger UI for free
+# Swagger UI is at /api/schema/swagger-ui/, ReDoc at /api/schema/redoc/.
 SPECTACULAR_SETTINGS = {
     "TITLE": "CodeXplain API",
     "DESCRIPTION": "AI-powered code explanation service with Redis caching and async processing.",
@@ -171,22 +160,24 @@ SPECTACULAR_SETTINGS = {
 }
 
 # ─── CORS ─────────────────────────────────────────────────────────────────────
+# Comma-separated list of frontend origins, with no trailing slashes.
 CORS_ALLOWED_ORIGINS = os.environ.get(
     "CORS_ALLOWED_ORIGINS",
-    "http://localhost:5173,http://127.0.0.1:5173"
+    "http://localhost:5173,http://127.0.0.1:5173",
 ).split(",")
 CORS_ALLOW_CREDENTIALS = True
 
-# ─── Groq API ─────────────────────────────────────────────────────────────────
+# ─── Groq ─────────────────────────────────────────────────────────────────────
+# The free tier caps output tokens per minute, so keep GROQ_MAX_TOKENS modest.
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "qwen/qwen3.6-27b")
-GROQ_MAX_TOKENS = int(os.environ.get("GROQ_MAX_TOKENS", "1200"))
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "openai/gpt-oss-20b")
+GROQ_MAX_TOKENS = int(os.environ.get("GROQ_MAX_TOKENS", "500"))
 
-# ─── Structured Logging ───────────────────────────────────────────────────────
-# Why structlog:
-# - Plain text logs are unsearchable at scale
-# - structlog outputs JSON → Datadog/CloudWatch can query by field
-# - e.g. filter all logs where cache_hit=true, language=python
+# ─── Logging ──────────────────────────────────────────────────────────────────
+# This is plain stdlib logging for Django and DRF. structlog (used in the views,
+# tasks and the exception handler) isn't configured here. It prints its own
+# key=value lines, which is why searching the Render logs for api_exception
+# or task_failed works.
 LOGGING = {
     "version": 1,
     "disable_existing_loggers": False,
