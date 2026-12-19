@@ -93,7 +93,8 @@ def explain_code_task(self, explanation_id: str) -> dict:
                     "You are an expert software engineer and teacher. "
                     "Explain code clearly and accurately using markdown: "
                     "headings, bullets, and inline code blocks. "
-                    "Structure: 1) Overview, 2) Step-by-step breakdown, 3) Key concepts."
+                    "Structure: 1) Overview, 2) Step-by-step breakdown, 3) Key concepts. "
+                    "Do not use HTML tags such as <br>."
                 ),
             },
             {
@@ -114,7 +115,10 @@ def explain_code_task(self, explanation_id: str) -> dict:
             max_tokens=settings.GROQ_MAX_TOKENS,
         )
 
-        explanation = response.choices[0].message.content
+        explanation = response.choices[0].message.content or ""
+        # Table cells can't hold line breaks, so models sometimes write <br>.
+        # react-markdown shows that as plain text, so swap it for a space.
+        explanation = explanation.replace("<br>", " ").replace("<br/>", " ").replace("<br />", " ")
         tokens_used = response.usage.total_tokens if response.usage else None
 
         # Store the answer so the next person who submits the same code skips Groq.
