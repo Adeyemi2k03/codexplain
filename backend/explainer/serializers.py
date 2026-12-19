@@ -1,35 +1,20 @@
 """
-Serializers layer — Single Responsibility: validate input, shape output.
+Serializers for the explainer app.
 
-Why a dedicated Serializer layer:
-- Serializers are the contract between your API and the outside world
-- They validate incoming data BEFORE it touches business logic
-- They control exactly what fields are exposed in responses
-- In a FAANG interview: "serializers are our input validation and
-  output shaping layer — business logic never touches raw request data"
-
-Think of serializers as a two-way transformer:
-  Incoming JSON → validated Python objects (deserialization)
-  Python objects → outgoing JSON (serialization)
+They check what the client sends us and decide what we send back.
 """
 
-from rest_framework import serializers
 from django.contrib.auth.models import User
+from rest_framework import serializers
+
 from .models import ExplanationRequest
 
 
-# ─── Auth Serializers ──────────────────────────────────────────────────────────
+# ─── Auth ─────────────────────────────────────────────────────────────────────
 
 class RegisterSerializer(serializers.ModelSerializer):
-    """
-    Validates and creates a new user account.
-
-    Why password write_only=True:
-    - Passwords must NEVER appear in API responses
-    - write_only=True means the field is accepted on input but never
-      included in serialized output — a security guarantee enforced
-      at the serializer layer, not the view layer
-    """
+    # write_only means these are read from the request but never sent back,
+    # so a password can't leak in a response.
     password = serializers.CharField(
         write_only=True,
         min_length=8,
@@ -55,43 +40,35 @@ class RegisterSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data: dict) -> User:
         validated_data.pop("password_confirm")
-        user = User.objects.create_user(
+        # create_user hashes the password. A plain User(...) would store it as text.
+        return User.objects.create_user(
             username=validated_data["username"],
             email=validated_data["email"],
             password=validated_data["password"],
         )
-        return user
 
 
 class UserSerializer(serializers.ModelSerializer):
-    """
-    Read-only representation of the authenticated user.
-    Only exposes safe, non-sensitive fields.
-    """
+    """What we show about a logged-in user. No password or other private fields."""
+
     class Meta:
         model = User
         fields = ["id", "username", "email", "date_joined"]
         read_only_fields = fields
 
 
-# ─── Explainer Serializers ─────────────────────────────────────────────────────
+# ─── Explanations ─────────────────────────────────────────────────────────────
 
 class ExplainRequestSerializer(serializers.Serializer):
     """
-    Validates the incoming explain request.
+    What the client sends to /explain/: just the code and the language.
 
-    Why Serializer not ModelSerializer here:
-    - The client sends {code, language} but we compute input_hash,
-      session_key, status etc. server-side
-    - ModelSerializer would expose internal fields the client shouldn't set
-    - Using plain Serializer gives us explicit control over the contract
-
-    Why max_length on code:
-    - Groq charges per token — unbounded input = unbounded cost
-    - 20,000 chars ~= 5,000 tokens, a reasonable ceiling
-    - Validation at the serializer layer means the view never receives
-      invalid data — fail fast, fail early
+    This is a plain Serializer, not a ModelSerializer, so the client can't set
+    server-side fields like input_hash, status or session_key.
     """
+
+    # Every token costs money, so cap the input. 20,000 characters is roughly
+    # 5,000 tokens.
     code = serializers.CharField(
         min_length=1,
         max_length=20_000,
@@ -111,19 +88,12 @@ class ExplainRequestSerializer(serializers.Serializer):
 
 class ExplanationResponseSerializer(serializers.ModelSerializer):
     """
-    Shapes the API response for a completed explanation.
+    The full result of one explanation, used when the frontend polls for it.
 
-    Why explicit fields instead of fields = '__all__':
-    - '__all__' is dangerous — it exposes new fields automatically
-      when the model changes, potentially leaking internal data
-    - Explicit fields = explicit contract = no surprises in production
-
-    Why cache_hit is included:
-    - Transparency: lets the client know if this was a cached response
-    - Useful for debugging and performance monitoring dashboards
-    - In a FAANG interview: "we expose cache_hit so client-side
-      telemetry can track cache efficiency"
+    Fields are listed by hand instead of using "__all__", so a column added to
+    the model later doesn't show up in the API by accident.
     """
+
     class Meta:
         model = ExplanationRequest
         fields = [
@@ -131,6 +101,7 @@ class ExplanationResponseSerializer(serializers.ModelSerializer):
             "language",
             "explanation",
             "status",
+            "error_message",  # the frontend shows this when status is FAILED
             "tokens_used",
             "cache_hit",
             "model_used",
@@ -141,16 +112,8 @@ class ExplanationResponseSerializer(serializers.ModelSerializer):
 
 
 class ExplanationHistorySerializer(serializers.ModelSerializer):
-    """
-    Lightweight serializer for listing past explanations.
-    Excludes the full code and explanation to keep list responses small.
+    """A short version for the history list, without the full code or explanation."""
 
-    Why a separate serializer for lists vs detail:
-    - Listing 50 explanations with full code/explanation bodies
-      would be megabytes of data — wasteful and slow
-    - FAANG principle: list endpoints return summaries,
-      detail endpoints return full data
-    """
     code_preview = serializers.SerializerMethodField()
 
     class Meta:
@@ -166,24 +129,15 @@ class ExplanationHistorySerializer(serializers.ModelSerializer):
         ]
 
     def get_code_preview(self, obj: ExplanationRequest) -> str:
-        """Return first 100 chars of code as a preview."""
         return obj.code[:100] + ("..." if len(obj.code) > 100 else "")
 
 
 class TaskStatusSerializer(serializers.Serializer):
     """
-    Response shape for async task status polling.
-
-    When a client submits code, they get back a task_id.
-    They then poll GET /api/explain/{id}/ to check status.
-    This serializer shapes that polling response.
-
-    Why async at all:
-    - Groq calls take 1-5 seconds
-    - HTTP best practice: don't hold connections open for slow operations
-    - The client gets an immediate 202 Accepted + task_id
-    - Polls until status = COMPLETED or FAILED
+    What /explain/ returns straight away. The client keeps the task_id and
+    polls /api/explanations/{id}/ until the status is COMPLETED or FAILED.
     """
+
     task_id = serializers.UUIDField()
     status = serializers.ChoiceField(choices=ExplanationRequest.Status.choices)
     message = serializers.CharField()

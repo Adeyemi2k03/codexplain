@@ -1,124 +1,89 @@
 """
-Celery Tasks layer — Single Responsibility: async execution of slow operations.
+Celery task that explains a piece of code with Groq.
 
-Why Celery tasks for LLM calls:
-
-The core problem: HTTP requests have a timeout. Groq calls take 1-5 seconds.
-At scale (100 concurrent users), 100 threads blocked waiting for Groq =
-your server is unresponsive to everyone else.
-
-The solution — async task queue:
-1. View receives request → validates → dispatches Celery task → returns 202
-2. Celery worker (separate process) picks up task → calls Groq → stores result
-3. Client polls GET /api/explain/{id}/ until status = COMPLETED
-
-This decouples your web server from your LLM calls entirely.
-The web server is always fast. The workers absorb the latency.
-
-In a FAANG interview: "we use the async worker pattern for any operation
-that exceeds ~200ms. LLM calls are 1-5 seconds — they must be async."
-
-Redis cache strategy (why hash the input):
-- SHA-256(code + language) = deterministic, collision-resistant cache key
-- If user A and user B paste the same code, user B gets cached result instantly
-- Zero Groq API call, zero tokens consumed, zero cost
-- Cache TTL = 24 hours (configurable) — explanations don't go stale quickly
+The view saves the request, hands it to this task and returns right away.
+The frontend then polls GET /api/explanations/{id}/ until the status is
+COMPLETED or FAILED.
 """
 
 import hashlib
+from datetime import datetime, timezone as tz
+
+import groq
 import structlog
-from datetime import timezone as tz, datetime
 from celery import shared_task
-from django.core.cache import cache
 from django.conf import settings
+from django.core.cache import cache
 from groq import Groq
 
 from .models import ExplanationRequest
 
 logger = structlog.get_logger(__name__)
 
+# Only these are worth retrying, because they usually clear up on their own.
+# A bad API key or a bad request fails the same way every time, so retrying
+# those just wastes time.
+RETRYABLE_ERRORS = (
+    groq.APIConnectionError,
+    groq.RateLimitError,
+    groq.InternalServerError,
+)
+
 
 def compute_input_hash(code: str, language: str) -> str:
-    """
-    Compute a deterministic SHA-256 hash of code + language.
-
-    Why SHA-256:
-    - Collision resistant: two different inputs won't produce the same hash
-    - Fixed length output: always 64 hex chars, safe as a cache key
-    - Fast: hashing 20KB of code takes microseconds
-    """
+    """Hash the language and code so identical input maps to the same cache key."""
     content = f"{language}::{code.strip()}"
     return hashlib.sha256(content.encode("utf-8")).hexdigest()
 
 
 def get_cache_key(input_hash: str) -> str:
-    """Namespaced cache key to avoid collisions with other cache entries."""
     return f"explanation:{input_hash}"
+
+
+def mark_failed(explanation_id: str, message: str) -> None:
+    # This message is shown to users through the polling endpoint, so keep it
+    # friendly. The raw error goes to the logs instead, because Groq's error
+    # text can include account details.
+    ExplanationRequest.objects.filter(id=explanation_id).update(
+        status=ExplanationRequest.Status.FAILED,
+        error_message=message,
+    )
 
 
 @shared_task(
     bind=True,
     max_retries=2,
-    default_retry_delay=3,
     name="explainer.tasks.explain_code",
 )
 def explain_code_task(self, explanation_id: str) -> dict:
-    """
-    Celery task that calls the Groq API and stores the result.
-
-    Why bind=True:
-    - Gives us access to `self` (the task instance)
-    - Allows self.retry() on transient failures (network timeout, rate limit)
-
-    Why max_retries=2:
-    - Groq occasionally rate limits or has transient errors
-    - Retrying twice covers most transient failures
-    - We don't retry indefinitely — that would hide real bugs
-
-    Why default_retry_delay=3:
-    - Wait 3 seconds between retries
-    - Gives Groq time to recover from a temporary overload
-
-    Task flow:
-    1. Load ExplanationRequest from DB
-    2. Check Redis cache — return cached result if found
-    3. Call Groq API
-    4. Cache the result in Redis
-    5. Save result to PostgreSQL
-    6. Return result dict
-    """
     log = logger.bind(explanation_id=explanation_id)
 
     try:
-        # ── Load the pending request ──────────────────────────────────────────
-        request = ExplanationRequest.objects.get(id=explanation_id)
-        request.status = ExplanationRequest.Status.PROCESSING
-        request.save(update_fields=["status"])
+        record = ExplanationRequest.objects.get(id=explanation_id)
+        record.status = ExplanationRequest.Status.PROCESSING
+        record.save(update_fields=["status"])
 
-        log.info("task_started", language=request.language)
+        log.info("task_started", language=record.language)
 
-        # ── Cache check ───────────────────────────────────────────────────────
-        # Why check cache inside the task (not the view):
-        # - The task might be retried; re-checking cache avoids duplicate
-        #   Groq calls if a previous retry already populated the cache
-        cache_key = get_cache_key(request.input_hash)
+        # Check the cache here rather than in the view. If this task is retried,
+        # an earlier attempt may already have stored the answer.
+        cache_key = get_cache_key(record.input_hash)
         cached = cache.get(cache_key)
 
         if cached:
             log.info("cache_hit", cache_key=cache_key)
-            request.explanation = cached["explanation"]
-            request.tokens_used = cached.get("tokens_used")
-            request.model_used = cached.get("model_used", settings.GROQ_MODEL)
-            request.status = ExplanationRequest.Status.COMPLETED
-            request.cache_hit = True
-            request.completed_at = datetime.now(tz=tz.utc)
-            request.save(update_fields=[
+            record.explanation = cached["explanation"]
+            record.tokens_used = cached.get("tokens_used")
+            record.model_used = cached.get("model_used", settings.GROQ_MODEL)
+            record.status = ExplanationRequest.Status.COMPLETED
+            record.cache_hit = True
+            record.completed_at = datetime.now(tz=tz.utc)
+            record.save(update_fields=[
                 "explanation", "tokens_used", "model_used",
                 "status", "cache_hit", "completed_at",
             ])
             return {"status": "completed", "cache_hit": True}
 
-        # ── Call Groq API ─────────────────────────────────────────────────────
         client = Groq(api_key=settings.GROQ_API_KEY)
 
         messages = [
@@ -134,8 +99,8 @@ def explain_code_task(self, explanation_id: str) -> dict:
             {
                 "role": "user",
                 "content": (
-                    f"Explain this {request.language} code:\n\n"
-                    f"```{request.language}\n{request.code.strip()}\n```"
+                    f"Explain this {record.language} code:\n\n"
+                    f"```{record.language}\n{record.code.strip()}\n```"
                 ),
             },
         ]
@@ -152,23 +117,21 @@ def explain_code_task(self, explanation_id: str) -> dict:
         explanation = response.choices[0].message.content
         tokens_used = response.usage.total_tokens if response.usage else None
 
-        # ── Store in Redis cache ──────────────────────────────────────────────
-        cache_payload = {
+        # Store the answer so the next person who submits the same code skips Groq.
+        cache.set(cache_key, {
             "explanation": explanation,
             "tokens_used": tokens_used,
             "model_used": settings.GROQ_MODEL,
-        }
-        cache.set(cache_key, cache_payload)  # TTL from settings (24h default)
+        })
         log.info("cached_result", cache_key=cache_key, tokens=tokens_used)
 
-        # ── Persist to PostgreSQL ─────────────────────────────────────────────
-        request.explanation = explanation
-        request.tokens_used = tokens_used
-        request.model_used = settings.GROQ_MODEL
-        request.status = ExplanationRequest.Status.COMPLETED
-        request.cache_hit = False
-        request.completed_at = datetime.now(tz=tz.utc)
-        request.save(update_fields=[
+        record.explanation = explanation
+        record.tokens_used = tokens_used
+        record.model_used = settings.GROQ_MODEL
+        record.status = ExplanationRequest.Status.COMPLETED
+        record.cache_hit = False
+        record.completed_at = datetime.now(tz=tz.utc)
+        record.save(update_fields=[
             "explanation", "tokens_used", "model_used",
             "status", "cache_hit", "completed_at",
         ])
@@ -177,22 +140,23 @@ def explain_code_task(self, explanation_id: str) -> dict:
         return {"status": "completed", "cache_hit": False, "tokens": tokens_used}
 
     except ExplanationRequest.DoesNotExist:
-        log.error("request_not_found", explanation_id=explanation_id)
+        log.error("request_not_found")
         return {"status": "failed", "error": "Request not found"}
 
-    except Exception as exc:
-        log.error("task_failed", error=str(exc), exc_type=type(exc).__name__)
+    except RETRYABLE_ERRORS as exc:
+        if self.request.retries < self.max_retries:
+            log.warning("task_retrying", error=str(exc), exc_type=type(exc).__name__)
+            # Wait a bit longer each time (5s, then 10s). That helps with
+            # per-minute rate limits.
+            raise self.retry(exc=exc, countdown=5 * (self.request.retries + 1))
 
-        # Retry on transient errors (network, rate limit)
-        try:
-            raise self.retry(exc=exc)
-        except self.MaxRetriesExceededError:
-            # All retries exhausted — mark as failed in DB
-            try:
-                request = ExplanationRequest.objects.get(id=explanation_id)
-                request.status = ExplanationRequest.Status.FAILED
-                request.error_message = str(exc)
-                request.save(update_fields=["status", "error_message"])
-            except ExplanationRequest.DoesNotExist:
-                pass
-            return {"status": "failed", "error": str(exc)}
+        log.error("task_failed", error=str(exc), exc_type=type(exc).__name__)
+        mark_failed(explanation_id, "The AI service is busy right now. Please try again in a minute.")
+        return {"status": "failed", "error": type(exc).__name__}
+
+    except Exception as exc:
+        # Everything else (wrong key, bad request, a bug) won't fix itself,
+        # so fail straight away instead of retrying.
+        log.error("task_failed", error=str(exc), exc_type=type(exc).__name__)
+        mark_failed(explanation_id, "Something went wrong while generating the explanation.")
+        return {"status": "failed", "error": type(exc).__name__}

@@ -154,10 +154,7 @@ const CodeExplainForm = () => {
           </div>
 
           {/* Submit row */}
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-            <p style={{ fontFamily: "var(--font-code)", fontSize: "0.68rem", color: "var(--text-3)" }}>
-              Powered by <span style={{ color: "var(--accent)" }}>Groq</span> · llama-3.3-70b
-            </p>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 12, flexWrap: "wrap" }}>
             <button
               type="submit"
               disabled={isPending}
