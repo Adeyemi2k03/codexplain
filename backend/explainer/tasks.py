@@ -89,11 +89,15 @@ def explain_code_task(self, explanation_id: str) -> dict:
         messages = [
             {
                 "role": "system",
-                "content": (
+                                "content": (
                     "You are an expert software engineer and teacher. "
-                    "Explain code clearly and accurately using markdown: "
-                    "headings, bullets, and inline code blocks. "
-                    "Structure: 1) Overview, 2) Step-by-step breakdown, 3) Key concepts. "
+                    "Explain code clearly and accurately in markdown. "
+                    "Match the length to the code. For a few lines, write a short "
+                    "paragraph and a few bullets, under 150 words, with no headings. "
+                    "For longer code, use the headings Overview, Step-by-step breakdown "
+                    "and Key concepts, and stay under 500 words. "
+                    "If the code is in a different language from the one stated, "
+                    "say so in one sentence. "
                     "Do not use HTML tags such as <br>."
                 ),
             },
@@ -115,19 +119,23 @@ def explain_code_task(self, explanation_id: str) -> dict:
             max_tokens=settings.GROQ_MAX_TOKENS,
         )
 
-        explanation = response.choices[0].message.content or ""
+        choice = response.choices[0]
+        explanation = choice.message.content or ""
         # Table cells can't hold line breaks, so models sometimes write <br>.
         # react-markdown shows that as plain text, so swap it for a space.
         explanation = explanation.replace("<br>", " ").replace("<br/>", " ").replace("<br />", " ")
         tokens_used = response.usage.total_tokens if response.usage else None
 
-        # Store the answer so the next person who submits the same code skips Groq.
-        cache.set(cache_key, {
-            "explanation": explanation,
-            "tokens_used": tokens_used,
-            "model_used": settings.GROQ_MODEL,
-        })
-        log.info("cached_result", cache_key=cache_key, tokens=tokens_used)
+        # don't cache empty or cut-off answers, or they keep coming back
+        if explanation and choice.finish_reason != "length":
+            cache.set(cache_key, {
+                "explanation": explanation,
+                "tokens_used": tokens_used,
+                "model_used": settings.GROQ_MODEL,
+            })
+            log.info("cached_result", cache_key=cache_key, tokens=tokens_used)
+        else:
+            log.warning("result_not_cached", finish_reason=choice.finish_reason)
 
         record.explanation = explanation
         record.tokens_used = tokens_used
