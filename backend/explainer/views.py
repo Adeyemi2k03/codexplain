@@ -27,7 +27,7 @@ from rest_framework.authtoken.views import ObtainAuthToken
 from django.contrib.auth.models import User
 from django.conf import settings
 from drf_spectacular.utils import extend_schema, OpenApiResponse
-from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
+from rest_framework.throttling import AnonRateThrottle, ScopedRateThrottle, UserRateThrottle
 
 from .models import ExplanationRequest
 from .serializers import (
@@ -48,14 +48,16 @@ logger = structlog.get_logger(__name__)
 class RegisterView(APIView):
     """
     POST /api/auth/register/
-    Create a new user account and return an auth token.
-
-    Why return token on register:
-    - User registers → immediately gets a token → no second login call needed
-    - Better UX: one round-trip for onboarding
+    Creates an account and returns a token, so the user doesn't have to log in
+    again straight after signing up.
     """
     permission_classes = [AllowAny]
-    throttle_scope = "anon"
+    # No authentication here, so a stale token in the header can't make
+    # sign-up fail with a 401.
+    authentication_classes = []
+    # Shares the "auth" rate (20 per hour) with login.
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
 
     @extend_schema(
         request=RegisterSerializer,
@@ -67,7 +69,6 @@ class RegisterView(APIView):
         serializer.is_valid(raise_exception=True)
         user: User = serializer.save()
 
-        # Create auth token for immediate use
         token, _ = Token.objects.get_or_create(user=user)
 
         logger.info("user_registered", username=user.username, user_id=user.id)
@@ -84,13 +85,13 @@ class RegisterView(APIView):
 class LoginView(ObtainAuthToken):
     """
     POST /api/auth/login/
-    Authenticate and return a token.
-
-    Why DRF's ObtainAuthToken:
-    - Battle-tested, handles brute-force protection via throttling
-    - Returns token that client stores in localStorage/header
-    - We extend it only to add user data to the response
+    Checks the username and password and returns the user's token. DRF's
+    ObtainAuthToken does the credential check, and this adds the user data.
     """
+    authentication_classes = []
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth"
+
     @extend_schema(
         description="Authenticate and receive an API token.",
         responses={200: {"type": "object", "properties": {
