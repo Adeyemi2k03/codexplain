@@ -1,41 +1,40 @@
 """
-Centralized exception handling layer.
-
-Why centralized exception handling:
-- Without this, DRF returns inconsistent error shapes:
-  validation errors look different from auth errors, which look
-  different from 404s — the client has to handle 5 different shapes
-- With a central handler, ALL errors follow one contract:
-  { "error": "...", "code": "...", "details": {...} }
-- In a FAANG interview: "our error contract is documented, consistent,
-  and handled in one place — not scattered across 20 views"
+One error handler for the whole API, so every error has the same shape:
+{"error": "...", "code": "...", "status_code": 400, "details": {...}}
 """
 
 import structlog
-from rest_framework.views import exception_handler
-from rest_framework.response import Response
 from rest_framework import status
+from rest_framework.response import Response
+from rest_framework.views import exception_handler
 
 logger = structlog.get_logger(__name__)
 
 
+def readable_message(data) -> str:
+    """Turn DRF's error data into one sentence a person can read."""
+    if isinstance(data, list):
+        return str(data[0]) if data else "An error occurred."
+
+    if not isinstance(data, dict) or not data:
+        return str(data)
+
+    if "detail" in data:
+        return str(data["detail"])
+
+    # validation errors are keyed by field, so just show the first one
+    field, messages = next(iter(data.items()))
+    message = messages[0] if isinstance(messages, list) and messages else messages
+
+    if field == "non_field_errors":
+        return str(message)
+    return f"{field}: {message}"
+
+
 def custom_exception_handler(exc: Exception, context: dict) -> Response | None:
-    """
-    Intercepts all DRF exceptions and normalizes them into a consistent shape.
-
-    Flow:
-    1. Call DRF's default handler first (handles auth, throttle, validation)
-    2. If DRF handled it, reformat the response into our shape
-    3. If DRF didn't handle it (unexpected error), return a 500
-
-    Why we call the default handler first:
-    - DRF already handles ThrottledException, NotAuthenticated,
-      ValidationError etc. correctly — we don't want to reimplement that
-    - We just want to reformat the output, not replace the logic
-    """
+    # let DRF deal with auth, throttling and validation first, then reshape it
     response = exception_handler(exc, context)
 
-    # Log every exception with structured context
     view = context.get("view")
     request = context.get("request")
 
@@ -49,34 +48,24 @@ def custom_exception_handler(exc: Exception, context: dict) -> Response | None:
     )
 
     if response is not None:
-        # DRF handled it — reformat to our consistent error shape
-        original_data = response.data
-
-        # Flatten DRF's nested error structure
-        if isinstance(original_data, dict):
-            detail = original_data.get("detail", str(original_data))
-        elif isinstance(original_data, list):
-            detail = original_data[0] if original_data else "An error occurred."
-        else:
-            detail = str(original_data)
-
         response.data = {
-            "error": str(detail),
+            "error": readable_message(response.data),
             "code": type(exc).__name__,
             "status_code": response.status_code,
         }
 
-        # Add validation details if present
+        # field-by-field errors, for forms
         if hasattr(exc, "detail") and isinstance(exc.detail, dict):
             response.data["details"] = exc.detail
 
         return response
 
-    # DRF didn't handle it — this is an unexpected server error
+    # anything DRF doesn't recognise is a bug on our side
     logger.critical(
         "unhandled_exception",
         exc_type=type(exc).__name__,
         exc_message=str(exc),
+        exc_info=exc,
     )
 
     return Response(

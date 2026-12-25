@@ -1,49 +1,41 @@
 """
-Views layer — Single Responsibility: handle HTTP request/response cycle.
+HTTP layer for the explainer app.
 
-Why ViewSets over APIViews:
-- ViewSets group related actions (list, create, retrieve) into one class
-- Less repetition — router auto-generates URLs from ViewSet actions
-- DRF routers follow REST conventions automatically
-- In a FAANG interview: "ViewSets enforce REST resource semantics
-  and reduce boilerplate — each resource has one class"
-
-Why views know nothing about Groq or caching:
-- Views only orchestrate: validate input → dispatch task → return response
-- Business logic (caching, LLM calls) lives in tasks.py
-- This is the single responsibility principle in practice
+Views only validate input, queue the work and return a response. Anything to do
+with Groq or caching lives in tasks.py.
 """
 
 import structlog
+from django.conf import settings
+from django.contrib.auth.models import User
+from django.shortcuts import get_object_or_404
+from drf_spectacular.utils import OpenApiResponse, extend_schema
 from rest_framework import status
-from rest_framework.decorators import action
-from rest_framework.permissions import IsAuthenticated, AllowAny
-from rest_framework.response import Response
-from rest_framework.views import APIView
-from rest_framework.viewsets import GenericViewSet
-from rest_framework.mixins import RetrieveModelMixin, ListModelMixin
 from rest_framework.authtoken.models import Token
 from rest_framework.authtoken.views import ObtainAuthToken
-from django.contrib.auth.models import User
-from django.conf import settings
-from drf_spectacular.utils import extend_schema, OpenApiResponse
+from rest_framework.decorators import action
+from rest_framework.mixins import ListModelMixin, RetrieveModelMixin
+from rest_framework.permissions import AllowAny, IsAuthenticated
+from rest_framework.response import Response
 from rest_framework.throttling import AnonRateThrottle, ScopedRateThrottle, UserRateThrottle
+from rest_framework.views import APIView
+from rest_framework.viewsets import GenericViewSet
 
 from .models import ExplanationRequest
 from .serializers import (
     ExplainRequestSerializer,
-    ExplanationResponseSerializer,
     ExplanationHistorySerializer,
+    ExplanationResponseSerializer,
     RegisterSerializer,
-    UserSerializer,
     TaskStatusSerializer,
+    UserSerializer,
 )
-from .tasks import explain_code_task, compute_input_hash
+from .tasks import compute_input_hash, explain_code_task
 
 logger = structlog.get_logger(__name__)
 
 
-# ─── Auth Views ────────────────────────────────────────────────────────────────
+# Auth
 
 class RegisterView(APIView):
     """
@@ -119,23 +111,20 @@ class LoginView(ObtainAuthToken):
 class LogoutView(APIView):
     """
     POST /api/auth/logout/
-    Invalidate the current auth token.
-
-    Why delete the token:
-    - Stateless token auth means the server can't "log out" a session
-    - Deleting the token from DB is the correct invalidation mechanism
-    - Next request with the old token will fail with 401
+    Deletes the token, so it stops working on the next request.
     """
     permission_classes = [IsAuthenticated]
 
     def post(self, request) -> Response:
-        request.user.auth_token.delete()
+        # filter() instead of request.user.auth_token, because someone logged in
+        # through a session (e.g. the admin) may not have a token at all
+        Token.objects.filter(user=request.user).delete()
         logger.info("user_logged_out", username=request.user.username)
         return Response({"message": "Successfully logged out."}, status=status.HTTP_200_OK)
 
 
 class MeView(APIView):
-    """GET /api/auth/me/ — Return the authenticated user's profile."""
+    """GET /api/auth/me/ - the logged-in user's profile."""
     permission_classes = [IsAuthenticated]
 
     @extend_schema(responses={200: UserSerializer})
@@ -143,10 +132,12 @@ class MeView(APIView):
         return Response(UserSerializer(request.user).data)
 
 
-# ─── Explainer ViewSet ─────────────────────────────────────────────────────────
+# Health
+
 class HealthView(APIView):
     permission_classes = [AllowAny]
-    throttle_classes = []  # No throttling on health check
+    # uptime checks shouldn't get throttled
+    throttle_classes = []
 
     def get(self, request) -> Response:
         return Response({
@@ -155,52 +146,36 @@ class HealthView(APIView):
             "model": settings.GROQ_MODEL,
             "provider": "Groq",
         })
-    
+
+
+# Explanations
+
 class ExplanationViewSet(RetrieveModelMixin, ListModelMixin, GenericViewSet):
     """
-    ViewSet for code explanations.
+    Submit code, poll for the result, and list your own history.
 
-    Why GenericViewSet + Mixins instead of ModelViewSet:
-    - ModelViewSet gives you create/update/delete automatically
-    - We don't want clients to directly create ExplanationRequest objects
-      (that goes through the /explain/ endpoint which dispatches a task)
-    - We don't want clients to update or delete explanations
-    - Using mixins gives us exactly what we need: retrieve + list
-    - In a FAANG interview: "we use the minimum surface area needed —
-      never expose endpoints you don't intend to support"
-
-    Authentication strategy:
-    - List/retrieve: requires auth (your history is private)
-    - explain action: allows any (users and anon can explain code)
+    There is no update or delete on purpose. Submitting and fetching by ID are
+    open to everyone, but the history list needs a login.
     """
 
+    # anything that isn't a UUID gets a 404 instead of crashing the lookup
+    lookup_value_regex = r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}"
+
     def get_serializer_class(self):
-        """
-        Why dynamic serializer selection:
-        - list() returns lightweight summaries (ExplanationHistorySerializer)
-        - retrieve() returns full detail (ExplanationResponseSerializer)
-        - This avoids over-fetching on list endpoints
-        """
+        # the list only needs a summary of each item
         if self.action == "list":
             return ExplanationHistorySerializer
         return ExplanationResponseSerializer
 
     def retrieve(self, request, *args, **kwargs):
-        """
-        Allow retrieving any explanation by ID for polling purposes.
-        """
-        from django.shortcuts import get_object_or_404
+        # Not limited to the owner, so anonymous users can poll for their result.
+        # Anyone who has the ID can read it.
         instance = get_object_or_404(ExplanationRequest, pk=kwargs["pk"])
         serializer = self.get_serializer(instance)
         return Response(serializer.data)
 
     def get_queryset(self):
-        """
-        Why filter queryset per user/session:
-        - Users only see their own explanations
-        - Anonymous users see explanations tied to their session
-        - This is row-level security at the ORM layer
-        """
+        # session_key holds the user id for logged-in users
         if self.request.user.is_authenticated:
             return ExplanationRequest.objects.filter(
                 session_key=str(self.request.user.id)
@@ -209,11 +184,6 @@ class ExplanationViewSet(RetrieveModelMixin, ListModelMixin, GenericViewSet):
         return ExplanationRequest.objects.filter(session_key=session_key)
 
     def get_permissions(self):
-        """
-        Why per-action permissions:
-        - 'explain' is open to everyone (core product feature)
-        - 'list' and 'retrieve' require auth (history is private data)
-        """
         if self.action in ["explain", "retrieve"]:
             return [AllowAny()]
         return [IsAuthenticated()]
@@ -231,22 +201,13 @@ class ExplanationViewSet(RetrieveModelMixin, ListModelMixin, GenericViewSet):
         ),
     )
     @action(detail=False, methods=["post"], url_path="explain",
-        throttle_classes=[AnonRateThrottle, UserRateThrottle])
+            throttle_classes=[AnonRateThrottle, UserRateThrottle])
     def explain(self, request) -> Response:
         """
         POST /api/explanations/explain/
 
-        Why 202 Accepted instead of 200 OK:
-        - 202 means "we received your request and will process it"
-        - 200 means "here is your result" — we don't have it yet
-        - Using 202 is semantically correct for async operations
-        - Clients know to poll; they don't wait on this connection
-
-        Request flow:
-        1. Validate input via serializer
-        2. Create ExplanationRequest in DB with PENDING status
-        3. Dispatch Celery task (non-blocking, returns immediately)
-        4. Return 202 with task_id for polling
+        Saves the request and hands it to Celery. Replies with 202 because the
+        explanation isn't ready yet.
         """
         serializer = ExplainRequestSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -254,7 +215,6 @@ class ExplanationViewSet(RetrieveModelMixin, ListModelMixin, GenericViewSet):
         code = serializer.validated_data["code"]
         language = serializer.validated_data["language"]
 
-        # Determine session/user identity
         if request.user.is_authenticated:
             session_key = str(request.user.id)
         else:
@@ -262,25 +222,15 @@ class ExplanationViewSet(RetrieveModelMixin, ListModelMixin, GenericViewSet):
                 request.session.create()
             session_key = request.session.session_key
 
-        # Compute cache key hash
-        input_hash = compute_input_hash(code, language)
-
-        # Create DB record
         explanation_request = ExplanationRequest.objects.create(
             code=code,
             language=language,
-            input_hash=input_hash,
+            input_hash=compute_input_hash(code, language),
             session_key=session_key,
             status=ExplanationRequest.Status.PENDING,
         )
 
-        # Dispatch async task — non-blocking
-        try:
-            explain_code_task.delay(str(explanation_request.id))
-        except Exception as task_err:
-            import traceback
-            print("TASK DISPATCH ERROR:", traceback.format_exc())
-            raise
+        explain_code_task.delay(str(explanation_request.id))
 
         logger.info(
             "explain_request_dispatched",
